@@ -49,7 +49,7 @@ ACK_HEADER = struct.Struct("!BII")    # type, msg_id, frag_id
 # Retransmission tuning (simulated seconds; the sim runs 100x slower than the
 # real network, so base RTT is 80-100 ms here).
 INITIAL_RTO = 0.3        # before any RTT sample, ~3x the inter-rack RTT
-MIN_RTO = 0.15
+MIN_RTO = 0.005
 MAX_RTO = 2.0
 MAX_BACKOFF = 16         # cap on the exponential backoff multiplier
 RTO_ALPHA, RTO_BETA, RTO_K = 1 / 8, 1 / 4, 4   # RFC 6298 constants
@@ -57,26 +57,41 @@ RTO_ALPHA, RTO_BETA, RTO_K = 1 / 8, 1 / 4, 4   # RFC 6298 constants
 # have been ACKed. 0 disables it.
 FAST_RETX_THRESHOLD = 3
 
+# 64 full-size packets per 100 ms RTT starts each path at about 7.5 Mbps.
+# Space transmissions across the RTT so concurrent senders can share queues.
+INITIAL_CWND = 64
+INITIAL_RTT = 0.1
+ADDITIVE_INCREASE = 4.0  # packets per RTT of new ACKs
+
 
 @dataclass
 class SendWindow:
-    cwnd: float = 8
+    cwnd: float = INITIAL_CWND
+    next_send_at: float = 0.0
+    pace_armed: bool = False
+    last_ack: float = 0.0
     pending: deque[tuple[tuple[int, int], bytes]] = field(default_factory=deque)
+    # Ordered set of losses waiting for a paced retransmission.
+    retries: dict[tuple[int, int], None] = field(default_factory=dict)
     # Retain the exact datagram until its individual ACK so it can be retried.
     inflight: dict[tuple[int, int], bytes] = field(default_factory=dict)
     # Per in-flight fragment: when it was last (re)sent and its send-order
     # number, used for RTO deadlines and for fast retransmit.
     sent_at: dict[tuple[int, int], float] = field(default_factory=dict)
+    deadlines: dict[tuple[int, int], float] = field(default_factory=dict)
     send_seq: dict[tuple[int, int], int] = field(default_factory=dict)
     later_acks: dict[tuple[int, int], int] = field(default_factory=dict)
     retransmitted: set[tuple[int, int]] = field(default_factory=set)
     next_seq: int = 0
+    # Sequence boundary of the flight for which we last reduced cwnd.
+    recovery_until: int = -1
     # RTT estimate (RFC 6298) and timeout state.
     srtt: float | None = None
     rttvar: float = 0.0
     rto: float = INITIAL_RTO
     backoff: int = 1
-    timer_armed: bool = False
+    backoff_until: int = -1
+    timer_deadline: float | None = None
 
     def current_rto(self) -> float:
         return min(MAX_RTO, self.rto * self.backoff)
@@ -119,14 +134,23 @@ class MySender(Sender):
     def on_start(self):
         self.windows = {addr: SendWindow() for addr in self.peers.values()}
         self.timer_addrs = {self._timer_name(addr): addr for addr in self.windows}
+        self.pace_addrs = {self._pace_name(addr): addr for addr in self.windows}
 
     @staticmethod
     def _timer_name(addr):
         return f"rto:{addr[0]}:{addr[1]}"
 
+    @staticmethod
+    def _pace_name(addr):
+        return f"pace:{addr[0]}:{addr[1]}"
+
     def on_app_data(self, msg: AppMessage):
         addr = self.peer(msg.dst)
         window = self.windows[addr]
+        # After a quiet RTT the previous round's congestion estimate is stale.
+        # Start the next round at half to one initial window, still paced.
+        if not window.inflight and window.srtt and self.now() - window.last_ack > window.srtt:
+            window.cwnd = min(INITIAL_CWND, max(window.cwnd, INITIAL_CWND / 2))
         payload = msg.payload
         capacity = self.max_datagram - DATA_HEADER.size
         total = max(1, (len(payload) + capacity - 1) // capacity)
@@ -139,42 +163,59 @@ class MySender(Sender):
 
     def _fill_window(self, addr):
         window = self.windows[addr]
-        while window.pending and len(window.inflight) < int(window.cwnd):
-            key, packet = window.pending.popleft()
-            window.inflight[key] = packet
+        now = self.now()
+        while window.retries or (window.pending and len(window.inflight) < int(window.cwnd)):
+            if window.next_send_at > now + 1e-9:
+                if not window.pace_armed:
+                    self.set_timer(self._pace_name(addr), window.next_send_at - now)
+                    window.pace_armed = True
+                return
+            if window.retries:
+                key = next(iter(window.retries))
+                del window.retries[key]
+                window.retransmitted.add(key)
+            else:
+                key, packet = window.pending.popleft()
+                window.inflight[key] = packet
             self._transmit(addr, key)
+            window.next_send_at = now + (window.srtt or INITIAL_RTT) / window.cwnd
 
     def _transmit(self, addr, key):
         """(Re)send one in-flight fragment and stamp it for RTO / fast retx."""
         window = self.windows[addr]
         window.sent_at[key] = self.now()
+        window.deadlines[key] = window.sent_at[key] + window.current_rto()
         window.send_seq[key] = window.next_seq
         window.next_seq += 1
         window.later_acks[key] = 0
         self.send_datagram(window.inflight[key], to=addr)
-        if not window.timer_armed:
+        if window.timer_deadline is None or window.deadlines[key] < window.timer_deadline:
             self._arm_timer(addr)
 
-    def _retransmit(self, addr, key):
-        self.windows[addr].retransmitted.add(key)
-        self._transmit(addr, key)
+    @staticmethod
+    def _queue_retry(window, key):
+        window.retries[key] = None
+        del window.deadlines[key]
 
     def _arm_timer(self, addr):
-        """Set the per-destination timer for the oldest in-flight fragment."""
+        """Wake at the earliest outstanding deadline, including after backoff."""
         window = self.windows[addr]
         name = self._timer_name(addr)
-        if not window.inflight:
-            if window.timer_armed:
+        if not window.deadlines:
+            if window.timer_deadline is not None:
                 self.cancel_timer(name)
-                window.timer_armed = False
+                window.timer_deadline = None
             return
-        deadline = min(window.sent_at.values()) + window.current_rto()
-        self.set_timer(name, max(0.0, deadline - self.now()))
-        window.timer_armed = True
+        deadline = min(window.deadlines.values())
+        if deadline != window.timer_deadline:
+            self.set_timer(name, max(0.0, deadline - self.now()))
+            window.timer_deadline = deadline
 
     def _forget(self, window, key):
         del window.inflight[key]
         window.sent_at.pop(key, None)
+        window.deadlines.pop(key, None)
+        window.retries.pop(key, None)
         window.send_seq.pop(key, None)
         window.later_acks.pop(key, None)
         window.retransmitted.discard(key)
@@ -186,7 +227,8 @@ class MySender(Sender):
         else:
             window.rttvar = (1 - RTO_BETA) * window.rttvar + RTO_BETA * abs(window.srtt - rtt)
             window.srtt = (1 - RTO_ALPHA) * window.srtt + RTO_ALPHA * rtt
-        window.rto = min(MAX_RTO, max(MIN_RTO, window.srtt + RTO_K * window.rttvar))
+        margin = max(0.2 * window.srtt, RTO_K * window.rttvar)
+        window.rto = min(MAX_RTO, max(MIN_RTO, window.srtt + margin))
 
     def on_datagram(self, data, addr):
         if len(data) != ACK_HEADER.size or addr not in self.windows:
@@ -198,53 +240,63 @@ class MySender(Sender):
             return
 
         # Karn's rule: an ACK for a retransmitted fragment is ambiguous.
-        if key not in window.retransmitted:
+        first_transmission = key not in window.retransmitted
+        if first_transmission:
             self._sample_rtt(window, self.now() - window.sent_at[key])
+        window.last_ack = self.now()
         window.backoff = 1
         acked_seq = window.send_seq[key]
         self._forget(window, key)
-        self._on_ack(addr)
+        if acked_seq > window.recovery_until:
+            window.cwnd += ADDITIVE_INCREASE / window.cwnd
 
         # Fast retransmit: fragments sent before this one that are still
         # unacked have likely been lost.
-        if FAST_RETX_THRESHOLD:
+        if FAST_RETX_THRESHOLD and first_transmission:
             for other, seq in list(window.send_seq.items()):
-                if seq < acked_seq:
+                if seq < acked_seq and other not in window.retries:
                     window.later_acks[other] += 1
                     if window.later_acks[other] == FAST_RETX_THRESHOLD:
-                        self._on_loss(addr, timeout=False)
-                        self._retransmit(addr, other)
+                        self._on_loss(window, seq, timeout=False)
+                        self._queue_retry(window, other)
 
         self._fill_window(addr)
         self._arm_timer(addr)   # follow the new oldest fragment, or cancel
 
     def on_timer(self, name):
+        if name in self.pace_addrs:
+            addr = self.pace_addrs[name]
+            self.windows[addr].pace_armed = False
+            self._fill_window(addr)
+            return
         addr = self.timer_addrs.get(name)
         if addr is None:
             return
         window = self.windows[addr]
-        window.timer_armed = False
+        window.timer_deadline = None
         if not window.inflight:
             return
         now = self.now()
-        rto = window.current_rto()
         # Small slack so float rounding doesn't skip the fragment we woke for.
-        expired = [k for k, t in window.sent_at.items() if t + rto <= now + 1e-9]
+        expired = [k for k, deadline in window.deadlines.items() if deadline <= now + 1e-9]
         if expired:
-            self._on_loss(addr, timeout=True)
-            window.backoff = min(MAX_BACKOFF, window.backoff * 2)
+            newest = max(window.send_seq[k] for k in expired)
+            self._on_loss(window, newest, timeout=True)
+            if newest > window.backoff_until:
+                window.backoff = min(MAX_BACKOFF, window.backoff * 2)
+                window.backoff_until = window.next_seq - 1
             for key in sorted(expired, key=window.send_seq.__getitem__):
-                self._retransmit(addr, key)
+                self._queue_retry(window, key)
+            self._fill_window(addr)
         self._arm_timer(addr)
 
-    # ---- congestion-control hooks (Phase 4) ---------------------------------
-
-    def _on_ack(self, addr):
-        """A new fragment was ACKed. Phase 4: grow cwnd here."""
-
-    def _on_loss(self, addr, timeout):
-        """A fragment was judged lost (timeout=True for an RTO, False for a
-        fast retransmit). Phase 4: shrink cwnd here."""
+    @staticmethod
+    def _on_loss(window, seq, timeout):
+        # Several gaps in one flight can trigger fast retransmit and timeout.
+        # Cut once for that flight, while still repairing each missing packet.
+        if seq > window.recovery_until:
+            window.cwnd = max(2.0, window.cwnd * (0.5 if timeout else 0.8))
+            window.recovery_until = window.next_seq - 1
 
 
 def data_p_assemble(curr_id, waiting, result):
