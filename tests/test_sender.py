@@ -211,7 +211,66 @@ def test_staggered_timeouts_keep_deadlines_and_cut_window_once(clocked):
     assert sim.send.call_count == 1
 
 
-def test_datacenter_incast_recovers_and_meets_targets(tmp_path):
+@pytest.mark.parametrize("gaps", [1, 2])
+def test_parity_recovers_one_gap_and_reports_multiple_gaps(tmp_path, clocked, gaps):
+    sender, tx, clock = clocked
+    addr = PEERS["receiver0"]
+    count = protocol.STRIPE_SIZE
+    # End on a short fragment, so XOR recovery must also restore its length.
+    msg = AppMessage(9, "receiver0", (count - 1) * 1459 + 951, None, 0)
+    sender.on_app_data(msg)
+    fire_pacer(sender, clock, addr, count - 1)
+    packets = [call.args[0] for call in tx.send.call_args_list]
+    assert len(packets) == count + 1 and packets[-1][0] == protocol.PARITY_PACKET
+    assert max(map(len, packets)) <= sender.max_datagram
+
+    rx = Mock()
+    rx.now.return_value = 0.05
+    src = ("10.0.0.5", 5005)
+    receiver = protocol.MyReceiver("receiver0", "", 0, {"sender0": src}, 0, 1, tmp_path,
+                                   expected=[msg], _sim=rx)
+    receiver.on_start()
+    for packet in reversed(packets[:count - gaps]):
+        receiver.on_datagram(packet, src)
+    receiver.on_datagram(packets[-1], src)
+    report = next(call.args[0] for call in rx.send.call_args_list
+                  if call.args[0][0] == protocol.STRIPE_ACK)
+    clock["t"] = 0.1
+    sender.on_datagram(report, addr)
+    if gaps == 1:
+        assert not sender.windows[addr].inflight
+        assert receiver.delivered(msg.msg_id)
+    else:
+        assert not receiver.delivered(msg.msg_id)
+        assert set(sender.windows[addr].inflight) == {(9, count - 2), (9, count - 1)}
+        fire_pacer(sender, clock, addr)
+        for call in tx.send.call_args_list[len(packets):]:
+            receiver.on_datagram(call.args[0], src)
+    receiver.on_datagram(packets[count - 1], src)  # late original or duplicate
+    rx.deliver.assert_called_once_with(msg.msg_id, msg.payload)
+    receiver._finish()
+
+
+def test_silent_path_sends_one_probe_until_an_ack_arrives(clocked):
+    sender, sim, clock = clocked
+    addr = PEERS["receiver0"]
+    sender.on_app_data(AppMessage(7, "receiver0", 3 * 1459, None, 0))
+    fire_pacer(sender, clock, addr, 2)
+    sim.send.reset_mock()
+    window = sender.windows[addr]
+    for _ in range(2):
+        clock["t"] = window.timer_deadline
+        sender.on_timer(sender._timer_name(addr))
+    assert [frag_of(call) for call in sim.send.call_args_list] == [(7, 0), (7, 0)]
+    sender.on_app_data(AppMessage(8, "receiver0", 42, None, 0))
+    assert sim.send.call_count == 2
+    sender.on_datagram(ack(7, 0), addr)
+    assert window.probe_key is None
+    assert sim.send.call_count == 3
+
+
+@pytest.mark.parametrize("short_rounds", [False, True], ids=["fragmented", "short-lossy-rounds"])
+def test_datacenter_incast_recovers_and_meets_targets(tmp_path, short_rounds):
     pytest.importorskip("transportlab._tlsim")
     card = {
         "id": "lossy_incast", "seed": 1, "drain_s": 1,
@@ -225,6 +284,10 @@ def test_datacenter_incast_recovers_and_meets_targets(tmp_path):
             "duration_s": 1.2, "loss_pct": 2,
         }],
     }
+    if short_rounds:
+        card["seed"] = 8
+        card["flows"][0].update(msg_bytes=1400, burst_bytes=24 * 1400, period_s=0.7, rounds=5)
+        card["events"][0].update(t_s=0.3, duration_s=3.5)
     workload = tmp_path / "incast.yaml"
     workload.write_text(yaml.safe_dump(card))
     result = run_trial("datacenter", str(workload), protocol.__file__, tmp_path / "run")
