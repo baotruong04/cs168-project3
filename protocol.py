@@ -1,6 +1,6 @@
-"""Your protocol.
+"""DCRT, the team's data center transport protocol.
 
-    make run SCENARIO=leo              # in ns-3, the simulated network
+    make run SCENARIO=datacenter
 
 What the base class gives you, on both Sender and Receiver:
 
@@ -33,32 +33,61 @@ transportlab/api.py has relevant functions.
 
 from __future__ import annotations
 
-from transportlab.api import Receiver, Sender
+import struct
+from collections import deque
+from dataclasses import dataclass, field
 
-# The scenario your team chose: "leo", "datacenter" or "sensor". Gradescope
-# grades your protocol on this scenario, and rejects it while this is empty.
-SCENARIO = ""
+from transportlab.api import AppMessage, Receiver, Sender
+
+SCENARIO = "datacenter"
+
+DATA, ACK = 0, 1
+DATA_HEADER = struct.Struct("!BIII")  # type, msg_id, zero-based frag_id, total_frags
+ACK_HEADER = struct.Struct("!BII")    # type, msg_id, frag_id
+
+
+@dataclass
+class SendWindow:
+    cwnd: float = 8
+    pending: deque[tuple[tuple[int, int], bytes]] = field(default_factory=deque)
+    # Retain the exact datagram until its individual ACK so it can be retried.
+    inflight: dict[tuple[int, int], bytes] = field(default_factory=dict)
 
 
 class MySender(Sender):
     def on_start(self):
-        """Once, before any messages arrive. Set up your state here."""
+        self.windows = {addr: SendWindow() for addr in self.peers.values()}
 
-    def on_app_data(self, msg):
-        """The application has a message for you. You'll need this.
+    def on_app_data(self, msg: AppMessage):
+        addr = self.peer(msg.dst)
+        window = self.windows[addr]
+        payload = msg.payload
+        capacity = self.max_datagram - DATA_HEADER.size
+        total = max(1, (len(payload) + capacity - 1) // capacity)
+        for frag_id in range(total):
+            start = frag_id * capacity
+            header = DATA_HEADER.pack(DATA, msg.msg_id, frag_id, total)
+            packet = header + payload[start:start + capacity]
+            window.pending.append(((msg.msg_id, frag_id), packet))
+        self._fill_window(addr)
 
-        msg.msg_id, msg.payload (bytes), msg.dst (the receiver's name),
-        msg.size, and msg.deadline_s (None when there is no deadline).
-        """
+    def _fill_window(self, addr):
+        window = self.windows[addr]
+        while window.pending and len(window.inflight) < int(window.cwnd):
+            key, packet = window.pending.popleft()
+            window.inflight[key] = packet
+            self.send_datagram(packet, to=addr)
 
     def on_datagram(self, data, addr):
-        """A datagram arrived from the network, such as an ack."""
-
-    def on_timer(self, name):
-        """A timer you set with self.set_timer(name, ...) went off."""
-
-    def on_stop(self):
-        """Once, at the end of the trial."""
+        if len(data) != ACK_HEADER.size or addr not in self.windows:
+            return
+        kind, msg_id, frag_id = ACK_HEADER.unpack(data)
+        window = self.windows[addr]
+        key = (msg_id, frag_id)
+        if kind != ACK or key not in window.inflight:
+            return
+        del window.inflight[key]
+        self._fill_window(addr)
 
 
 class MyReceiver(Receiver):
