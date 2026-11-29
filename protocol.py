@@ -37,8 +37,44 @@ from transportlab.api import Receiver, Sender
 
 # The scenario your team chose: "leo", "datacenter" or "sensor". Gradescope
 # grades your protocol on this scenario, and rejects it while this is empty.
-SCENARIO = ""
+SCENARIO = "datacenter"
 
+#pls change if needed
+DATA_PACKET = 1
+ACK_PACKET = 0
+
+def parse_packet(data: bytes):
+    """ 
+    ASSUMES THAT LEN WAS ALREADY CHECKED
+
+    parses data bytes and returns:
+    Type, Msg ID, Fragment ID
+    if Type is data packet, also returns Total Fragments and Payload 
+    """"
+
+    packet_type = int.from_bytes(data[:1], byteorder='big')
+    msg_id = int.from_bytes(data[1:5], byteorder='big')
+    frag_id = int.from_bytes(data[5:9], byteorder='big')
+
+    if packet_type == ACK_PACKET:
+        return packet_type, msg_id, frag_id
+
+    total_frag = int.from_bytes(data[9:13], byteorder='big')
+    payload = data[13:]
+    return packet_type, msg_id, frag_id, total_frag, payload
+
+def make_packet(p_type, msg, frag, total=None, payload = None):
+    """ returns packet based off passed in type"""
+
+    b_type = p_type.to_bytes(1, byteorder='big')
+    b_msg = msg.to_bytes(4, byteorder='big')
+    b_frag = frag.to_bytes(4, byteorder='big')
+
+    if p_type == ACK_PACKET:
+        return b"".join([b_type, b_msg, b_frag])
+    
+    b_total = total.to_bytes(4, byteorder='big')
+    return b"".join([b_type, b_msg, b_frag,b_total,payload])
 
 class MySender(Sender):
     def on_start(self):
@@ -61,9 +97,23 @@ class MySender(Sender):
         """Once, at the end of the trial."""
 
 
+def data_p_assemble(curr_id, waiting, result):
+    """ iteratively updating the result if possible based on the waiting fragments"""
+    while curr_id in waiting:
+        result.extend(waiting[curr_id])
+        waiting.pop(curr_id)
+        curr_id += 1
+
+    return curr_id, waiting, result
+
 class MyReceiver(Receiver):
     def on_start(self):
         """Once, at the start of the trial."""
+        this.curr_frags_left = {}
+        this.curr_frag_id = {}
+        this.curr_msg = []
+        this.waiting_frags = {}
+        this.complete = {}
 
     def on_datagram(self, data, addr):
         """A datagram arrived from the network. You'll need this.
@@ -71,6 +121,44 @@ class MyReceiver(Receiver):
         Call self.deliver(msg_id, payload) when you have a whole message.
         `addr` is where it came from, if you want to reply.
         """
+
+        if not isinstance(data, bytes) or len(data) < 13:
+            return
+        
+        p_type, msg_id, frag_id, total_frag, payload = parse_packet(data)
+
+        #initialize state for giving msg
+        if msg_id not in self.curr_msg:
+            self.curr_msg.append(msg_id)
+            self.curr_frags_left[msg_id] = total_frag
+            self.curr_frag_id[msg_id] = 0
+            self.waiting_frags[msg_id] = {}
+            self.complete[msg_id] = bytearray()
+        
+        #if the frag_id is not the 'next' fragment nor a previously received fragment, add it to the waiting list to be appended to the result later
+        if frag_id > self.curr_frag_id[msg_id] and frag_id not in self.waiting_frags[msg_id]:
+            self.waiting_frags[msg_id][frag_id] = payload
+            self.curr_frags_left[msg_id] -= 1
+
+        # if it is the 'next' fragment, add it to the result and update vars accordingly. Then, append waiting fragments if possible
+        elif frag_id == self.curr_frag_id[msg_id]
+            self.complete[msg_id].extend(payload)
+            self.curr_frag_id[msg_id] += 1
+            self.curr_frags_left[msg_id] -= 1
+
+            self.curr_frag_id[msg_id], self.waiting_frags[msg_id], self.complete[msg_id] = data_p_assemble(
+                self.curr_frag_id[msg_id], 
+                self.waiting_frags[msg_id], 
+                self.complete[msg_id])
+        
+        #send ack, even for duplicates
+        ack_p = make_packet(ACK_PACKET, msg_id, frag_id)
+        self.send_datagram(ack_p, addr)
+        
+        #if there are no frags left and the msg has not been previously sent, deliver the msg
+        if self.curr_frags_left[msg_id] == 0 and not self.delivered(msg_id):
+            self.deliver(msg_id, self.complete[msg_id])
+
 
     def on_timer(self, name):
         """A timer you set with self.set_timer(name, ...) went off."""
